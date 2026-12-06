@@ -1,4 +1,4 @@
-# bandalarga-portale-immobiliare
+# bandalarga-portale
 
 Copertura delle reti a banda ultralarga per comune, dalla Broadband Map di AGCOM (reportistica trimestrale), con lo storico dei rilasci.
 
