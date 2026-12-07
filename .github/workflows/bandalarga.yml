@@ -1,6 +1,6 @@
 name: Aggiorna copertura banda larga
 
-# Ogni mese il giorno 10: scarica i nuovi rilasci trimestrali AGCOM.
+# Ogni mese il giorno 10: scarica i nuovi rilasci AGCOM della rete fissa (trimestrali) e della copertura mobile.
 on:
   schedule:
     - cron: "31 4 10 * *"
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   aggiorna:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -30,8 +30,12 @@ jobs:
       - name: Installa dipendenze Python
         run: pip install -r requirements.txt
 
-      - name: Scarica ed elabora
+      - name: Rete fissa
         run: python aggiorna_bandalarga.py
+
+      - name: Copertura mobile (4G e 5G)
+        if: always()
+        run: python copertura_mobile.py
 
       - name: Salva i dati
         if: always()
