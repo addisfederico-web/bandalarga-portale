@@ -7,7 +7,7 @@ pubblicati, scarica quelli nuovi e calcola per ogni comune la percentuale di sup
 
 Uscite:
   dati/mobile/copertura_mobile_AAAA-MM-GG.csv   un file per rilascio (data dei dati AGCOM)
-  dati/mobile/aree_<tecnologia>.geojson.gz      aree di copertura dell'ultimo rilascio (semplificate)
+  dati/mobile/aree/<tecnologia>/<provincia>.geojson.gz   aree di copertura dell'ultimo rilascio (semplificate)
   dati/mobile/stato.json                        rilasci elaborati
 """
 from __future__ import annotations
@@ -103,46 +103,64 @@ def scarica_layer(servizio: str, layer: int) -> list[tuple[str, int, object]]:
     return out
 
 
-def superfici_comuni() -> dict[str, float]:
-    """Superficie (km²) di ogni comune dai confini generalizzati Istat più recenti."""
-    for anno in range(date.today().year, date.today().year - 4, -1):
+_SUPERFICI: dict[int, dict[str, float]] = {}
+
+
+def superfici_anno(anno: int) -> dict[str, float]:
+    """Superficie (km²) di ogni comune dai confini generalizzati Istat al 1° gennaio dell'anno ({} se mancano)."""
+    if anno not in _SUPERFICI:
+        aree: dict[str, float] = {}
         r = S.get(CONFINI.format(anno=anno), timeout=300)
-        if r.status_code != 200 or not r.content.startswith(b"PK"):
-            continue
-        cartella = Path(tempfile.mkdtemp())
-        zipfile.ZipFile(io.BytesIO(r.content)).extractall(cartella)
-        shp = next(p for p in cartella.rglob("*.shp") if re.match(r"Com\d", p.name))
-        sf = shapefile.Reader(str(shp))
-        campi = [f[0] for f in sf.fields[1:]]
-        i_cod = campi.index("PRO_COM_T")
-        aree = {}
-        for rec, geo in zip(sf.iterRecords(), sf.iterShapes()):
-            aree[str(rec[i_cod]).zfill(6)] = shape(geo.__geo_interface__).area / 1e6  # i confini Istat sono in metri
-        print(f"Confini Istat {anno}: {len(aree)} comuni", flush=True)
-        return aree
-    raise RuntimeError("confini Istat non disponibili")
+        if r.status_code == 200 and r.content.startswith(b"PK"):
+            cartella = Path(tempfile.mkdtemp())
+            zipfile.ZipFile(io.BytesIO(r.content)).extractall(cartella)
+            shp = next(p for p in cartella.rglob("*.shp") if re.match(r"Com\d", p.name))
+            sf = shapefile.Reader(str(shp))
+            i_cod = [f[0] for f in sf.fields[1:]].index("PRO_COM_T")
+            for rec, geo in zip(sf.iterRecords(), sf.iterShapes()):
+                aree[str(rec[i_cod]).zfill(6)] = shape(geo.__geo_interface__).area / 1e6  # confini Istat in metri
+        _SUPERFICI[anno] = aree
+    return _SUPERFICI[anno]
+
+
+def superfici_per(codici: set[str]) -> dict[str, float]:
+    """Confini Istat con i codici dei comuni usati da AGCOM nel rilascio (AGCOM può usare codici di anni
+    precedenti, es. le vecchie province sarde): si sceglie l'anno che ne trova di più."""
+    migliore, trovati, scelto = {}, -1, None
+    for anno in range(date.today().year, date.today().year - 6, -1):
+        aree = superfici_anno(anno)
+        n = len(codici & set(aree))
+        if n > trovati:
+            migliore, trovati, scelto = aree, n, anno
+    print(f"  confini Istat {scelto}: {trovati}/{len(codici)} comuni del rilascio", flush=True)
+    return migliore
 
 
 def _arrotonda(c):
-    return [_arrotonda(x) for x in c] if isinstance(c[0], (list, tuple)) else [round(c[0], 5), round(c[1], 5)]
+    return [_arrotonda(x) for x in c] if isinstance(c[0], (list, tuple)) else [round(c[0], 4), round(c[1], 4)]
 
 
-def scrivi_aree(path: Path, aree: list[tuple[str, int, object]]) -> None:
-    feat = []
+def scrivi_aree(cartella: Path, aree: list[tuple[str, int, object]]) -> None:
+    """Un file per provincia (prime tre cifre del codice Istat): i file nazionali superano i 100 MB di GitHub."""
+    per_prov: dict[str, list] = defaultdict(list)
     for cod, n, g in aree:
         gs = g.simplify(SEMPLIFICAZIONE_GRADI, preserve_topology=True)
         if gs.is_empty:
             continue
         m = mapping(gs)
-        feat.append({"type": "Feature", "properties": {"codice_istat": cod, "operatori": n},
-                     "geometry": {"type": m["type"], "coordinates": _arrotonda(m["coordinates"])}})
-    feat.sort(key=lambda f: (f["properties"]["codice_istat"], f["properties"]["operatori"]))
-    dati = gzip.compress(json.dumps({"type": "FeatureCollection", "features": feat}, separators=(",", ":")).encode(), mtime=0)
-    if len(dati) > 95 * 1024 * 1024:  # limite GitHub di 100 MB per file
-        print(f"  {path.name}: {len(dati) // 2**20} MB, oltre il limite: non salvato", flush=True)
-        return
-    path.write_bytes(dati)
-    print(f"  {path.name}: {len(dati) // 2**20} MB", flush=True)
+        per_prov[cod[:3]].append({"type": "Feature", "properties": {"codice_istat": cod, "operatori": n},
+                                  "geometry": {"type": m["type"], "coordinates": _arrotonda(m["coordinates"])}})
+    if cartella.exists():
+        for vecchio in cartella.glob("*.geojson.gz"):
+            vecchio.unlink()
+    cartella.mkdir(parents=True, exist_ok=True)
+    totale = 0
+    for prov, feat in per_prov.items():
+        feat.sort(key=lambda f: (f["properties"]["codice_istat"], f["properties"]["operatori"]))
+        dati = gzip.compress(json.dumps({"type": "FeatureCollection", "features": feat}, separators=(",", ":")).encode(), mtime=0)
+        (cartella / f"{prov}.geojson.gz").write_bytes(dati)
+        totale += len(dati)
+    print(f"  {cartella}: {len(per_prov)} province, {totale // 2**20} MB", flush=True)
 
 
 def main() -> int:
@@ -154,7 +172,6 @@ def main() -> int:
     if not nuovi:
         print("Nessun rilascio nuovo")
         return 0
-    superfici = superfici_comuni()
     for servizio in nuovi:
         info = j(f"{SERVIZI}/{servizio}/MapServer")
         layer = {l["name"]: l["id"] for l in info.get("layers", [])}
@@ -170,8 +187,9 @@ def main() -> int:
             for cod, n, g in aree:
                 per_comune[cod][sigla][n] += km2(g)
             if ultimo:
-                scrivi_aree(DATI / f"aree_{sigla}.geojson.gz", aree)
+                scrivi_aree(DATI / "aree" / sigla, aree)
             del aree
+        superfici = superfici_per(set(per_comune))
         colonne = ["codice_istat", "superficie_km2"]
         for sigla in TECNOLOGIE.values():
             colonne += [f"{sigla}_perc_almeno_{k}_operatori" for k in range(1, 5)] + [f"{sigla}_max_operatori"]
